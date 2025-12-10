@@ -1,10 +1,16 @@
 """
-This module contains the Celery worker and tasks for the booking service.
+This module contains the Dramatiq worker and tasks for the booking service.
 """
 import time
 import anyio
 import logging
-from celery import Celery, chain, Task
+import dramatiq
+import os
+from dramatiq.brokers.redis import RedisBroker
+from dramatiq.brokers.stub import StubBroker
+from dramatiq.results import Results
+from dramatiq.results.backends import RedisBackend, StubBackend
+from dramatiq.middleware import AsyncIO, Retries
 from sqlalchemy import select
 from .db import db
 from .models import Booking
@@ -12,24 +18,25 @@ from .models import Booking
 # Configure logging
 logger = logging.getLogger(__name__)
 
-app = Celery('tasks',
-             broker='redis://localhost:6379/0',
-             backend='db+sqlite:///little-fast-celery.db',
-             include=["app.worker"])
+# Configure Broker and Result Backend
+if os.getenv("UNIT_TESTS") == "1":
+    result_backend = StubBackend()
+    broker = StubBroker()
+    broker.add_middleware(Results(backend=result_backend))
+    broker.add_middleware(AsyncIO())
+    dramatiq.set_broker(broker)
+else:
+    # Configure Redis Broker and Result Backend
+    redis_broker = RedisBroker(host="redis", port=6379)
+    result_backend = RedisBackend(host="redis", port=6379)
+    redis_broker.add_middleware(Results(backend=result_backend))
+    redis_broker.add_middleware(AsyncIO())
+    dramatiq.set_broker(redis_broker)
 
 
 class PaymentFailed(Exception):
     """Custom exception for payment failures."""
     pass
-
-
-class BaseTaskWithRetry(Task):
-    """
-    Base task with automatic retry mechanism.
-    """
-    autoretry_for = (Exception, KeyError)
-    retry_kwargs = {'max_retries': 5}
-    retry_backoff = True
 
 
 async def _process_payment(booking_id):
@@ -60,16 +67,16 @@ async def _process_payment(booking_id):
         logger.info(f"Payment processed successfully for booking_id: {booking_id}")
 
 
-@app.task(bind=True, base=BaseTaskWithRetry)
-def process_payment(self, booking_id):
+@dramatiq.actor(max_retries=5)
+async def process_payment(booking_id):
     """
-    Celery task to process the payment for a booking.
+    Dramatiq actor to process the payment for a booking.
 
     Args:
         booking_id (int): The ID of the booking to process the payment for.
     """
-    logger.info(f"{type(self)} -- Starting payment processing for booking_id: {booking_id}")
-    anyio.run(_process_payment, booking_id)
+    logger.info(f"Starting payment processing for booking_id: {booking_id}")
+    await _process_payment(booking_id)
     return booking_id
 
 
@@ -92,16 +99,16 @@ async def _send_confirmation_email(booking_id):
         logger.info(f"Booking {booking_id} confirmed and email sent.")
 
 
-@app.task(bind=True)
-def send_confirmation_email(self, booking_id):
+@dramatiq.actor
+async def send_confirmation_email(booking_id):
     """
-    Celery task to send a confirmation email for a booking.
+    Dramatiq actor to send a confirmation email for a booking.
 
     Args:
         booking_id (int): The ID of the booking to send the confirmation email for.
     """
-    logger.info(f"{type(self)} -- Sending confirmation email for booking_id: {booking_id}")
-    anyio.run(_send_confirmation_email, booking_id)
+    logger.info(f"Sending confirmation email for booking_id: {booking_id}")
+    await _send_confirmation_email(booking_id)
     return booking_id
 
 
@@ -122,39 +129,52 @@ async def _cancel_booking(booking_id):
         logger.warning(f"Booking {booking_id} has been cancelled due to a failure in the saga.")
 
 
-@app.task(bind=True)
-def cancel_booking(self, failed_task_id, booking_id, *args, **kwargs):
+@dramatiq.actor
+async def cancel_booking(message_data, exception_data):
     """
-    Celery task to cancel a booking. This is used as an error handler in the booking saga.
+    Dramatiq actor to cancel a booking. This is used as an error handler in the booking saga.
 
     Args:
-        failed_task_id (str): The ID of the task that failed.
-        booking_id (int): The ID of the booking to cancel.
+        message_data (dict): The message data of the failed task.
+        exception_data (dict): The exception data.
     """
-    logger.info(f"{type(self)} -- Cancelling booking_id: {booking_id} due to failed task: {failed_task_id}")
-    anyio.run(_cancel_booking, booking_id)
+    booking_id = message_data['args'][0]
+    logger.info(f"Cancelling booking_id: {booking_id} due to failed task.")
+    await _cancel_booking(booking_id)
 
 
-@app.task
+@dramatiq.actor
 def booking_saga(booking_id):
     """
-    Celery task that orchestrates the booking saga.
-    The saga is a chain of tasks that are executed in order.
-    If any task in the chain fails, the `cancel_booking` task is called.
+    Dramatiq actor that orchestrates the booking saga.
+    The saga is a pipeline of tasks that are executed in order.
+    If any task in the pipeline fails, the `cancel_booking` actor is called.
 
     Args:
         booking_id (int): The ID of the booking to start the saga for.
     """
-    # Create a chain of tasks for the saga.
-    # The chain consists of processing the payment and sending a confirmation email.
-    # If any of these tasks fail, the `on_error` handler is called, which cancels the booking.
-    saga = chain(
-        process_payment.s(booking_id),
-        send_confirmation_email.s(),
-    ).on_error(cancel_booking.s(booking_id))
+    # Create a pipeline of tasks for the saga.
+    # The pipeline consists of processing the payment and sending a confirmation email.
+    # If any of these tasks fail, the `on_failure` handler is called, which cancels the booking.
 
-    # Execute the saga asynchronously.
-    saga.apply_async()
+    # We use message_with_options to attach the on_failure callback to each step of the pipeline
+    # that we want to trigger the compensation logic.
+
+    # Note: In Dramatiq pipelines, the result of the previous actor is passed as the LAST argument
+    # to the next actor. process_payment returns booking_id, so send_confirmation_email will receive
+    # booking_id as argument.
+
+    payment_message = process_payment.message_with_options(
+        args=(booking_id,),
+        on_failure=cancel_booking
+    )
+
+    email_message = send_confirmation_email.message_with_options(
+        on_failure=cancel_booking
+    )
+
+    pipeline = (payment_message | email_message)
+    pipeline.run()
 
 
 async def _get_unprocessed_bookings():
@@ -168,13 +188,13 @@ async def _get_unprocessed_bookings():
         return unprocessed.scalars().all()
 
 
-@app.task
-def get_unprocessed_bookings():
+@dramatiq.actor(store_results=True)
+async def get_unprocessed_bookings():
     """
-    Celery task to get all unprocessed bookings and return their IDs.
+    Dramatiq actor to get all unprocessed bookings and return their IDs.
     """
     logger.info("Checking for unprocessed bookings.")
-    unprocessed_bookings = anyio.run(_get_unprocessed_bookings)
+    unprocessed_bookings = await _get_unprocessed_bookings()
     booking_ids = [b.id for b in unprocessed_bookings]
     logger.info(f"Found {len(booking_ids)} unprocessed bookings: {booking_ids}")
     return booking_ids

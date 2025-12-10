@@ -50,7 +50,7 @@ async def create_booking(booking_cmd: BookingCommand, db: AsyncSession = Depends
     await db.commit()
     await db.refresh(booking)
 
-    booking_saga.delay(booking.id)
+    booking_saga.send(booking.id)
     return {"message": "Booking process started", "booking_id": booking.id}
 
 
@@ -69,10 +69,10 @@ async def fetch_unprocessed_bookings(background_tasks: BackgroundTasks):
         """
         Fetches unprocessed bookings and triggers the booking saga for each.
         """
-        task = get_unprocessed_bookings.delay()
-        unprocessed_ids = task.get()
+        message = get_unprocessed_bookings.send()
+        unprocessed_ids = message.get_result(block=True)
         for booking_id in unprocessed_ids:
-            booking_saga.delay(booking_id)
+            booking_saga.send(booking_id)
 
     background_tasks.add_task(process_unprocessed)
     return {"message": "Started processing unprocessed bookings in the background."}

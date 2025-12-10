@@ -16,7 +16,7 @@ services:
 
   worker:
     build: .
-    command: celery -A app.worker worker --loglevel=info
+    command: dramatiq app.worker --watch .
     volumes:
       - .:/app
     depends_on:
